@@ -123,6 +123,44 @@ app.fragmentNames();  // → every placeholder name in the tree
 
 router.on("fragments:applied", (input, init, pushState, response, html, finalUrl, names) =&gt; {});</ui-code-block>
 
+        <h2>Leaving for another document</h2>
+        <p>
+          A router visit is a <code>fetch</code>, and a <code>fetch</code> cannot follow a redirect to
+          another origin (an OAuth start, a payment page, SSO): it fails with an opaque network error and
+          the page appears to hang. Every visit carries <code>X-Reactolith: 1</code>; a server that sees it
+          answers such a redirect with <code>X-Reactolith-Location</code> instead, and the router leaves the
+          page with a normal document navigation. Only <code>http(s)</code> locations are accepted, and a
+          relative one is resolved against the document.
+        </p>
+        <ui-code-block lang="ts">import { REACTOLITH_LOCATION_HEADER } from "reactolith"; // "X-Reactolith-Location"
+
+router.on("nav:external", (input, init, pushState, url) =&gt; {});   // about to leave, no render
+router.on("nav:restored", (input, init, pushState) =&gt; {});        // page came back from the bfcache
+
+const result = await router.visit("/connect/start", { method: "POST" });
+// result: { external: true, result: false, url: "https://accounts.example.com/…" }</ui-code-block>
+        <p>Server side, for any framework: when the request has <code>X-Reactolith</code> and the response is a redirect to another origin, send <code>409</code> (any status works) with the header instead. In Symfony that is one <code>kernel.response</code> listener:</p>
+        <ui-code-block lang="php">public function __invoke(ResponseEvent $event): void
+{
+    $request = $event-&gt;getRequest();
+    $response = $event-&gt;getResponse();
+    if (!$event-&gt;isMainRequest() || !$request-&gt;headers-&gt;has('X-Reactolith') || !$response-&gt;isRedirect()) {
+        return;
+    }
+    $target = $response-&gt;headers-&gt;get('Location');
+    if (null === $target || parse_url($target, PHP_URL_HOST) === $request-&gt;getHost()) {
+        return; // same origin: fetch follows it
+    }
+    $event-&gt;setResponse(new Response('', Response::HTTP_CONFLICT, ['X-Reactolith-Location' => $target]));
+}</ui-code-block>
+        <p>
+          Links and forms that always leave can still opt out of the router with
+          <code>rel="external"</code> or <code>target="_top"</code>. Keep in mind that the
+          Content-Security-Policy applies to the document the browser loaded, not to the page the router
+          swapped in — so a <code>form-action</code> that only the target page allows does not help after
+          a client-side visit.
+        </p>
+
         <h2>Form helpers</h2>
         <ui-code-block lang="ts">import {
   Form,

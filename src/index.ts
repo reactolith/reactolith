@@ -17,6 +17,7 @@ export {
   REACTOLITH_HEADER,
   REACTOLITH_VERSION,
   REACTOLITH_FROM_HEADER,
+  REACTOLITH_LOCATION_HEADER,
   REACTOLITH_FRAGMENTS_HEADER,
 } from "./streaming/protocol";
 export type { FragmentSink, FragmentStream } from "./streaming/FragmentSink";
