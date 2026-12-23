@@ -6,6 +6,7 @@ import {
   REACTOLITH_FRAGMENTS_HEADER,
   REACTOLITH_FROM_HEADER,
   REACTOLITH_HEADER,
+  REACTOLITH_LOCATION_HEADER,
   REACTOLITH_VERSION,
   SHELL_END,
 } from "./streaming/protocol";
@@ -69,6 +70,25 @@ export type RouterEventMap = {
     names: string[],
   ];
   "nav:cancelled": [input: URL | string, init: RequestInit, pushState: boolean];
+  /**
+   * The server answered with `X-Reactolith-Location`: the router is leaving
+   * the page for another document (`url`, absolute http(s)). No page was
+   * rendered and `nav:ended` does not fire — the visit ends with the page
+   * itself. If the page is restored from the back/forward cache instead,
+   * `nav:restored` follows.
+   */
+  "nav:external": [
+    input: URL | string,
+    init: RequestInit,
+    pushState: boolean,
+    url: string,
+  ];
+  /**
+   * A page that left through `nav:external` came back from the back/forward
+   * cache. Listeners that kept a loading or submitting state while the
+   * document navigation was pending reset it here.
+   */
+  "nav:restored": [input: URL | string, init: RequestInit, pushState: boolean];
 };
 
 export type VisitResult =
@@ -84,6 +104,13 @@ export type VisitResult =
   | {
       cancelled: true;
       result: false;
+    }
+  | {
+      /** The server sent the visitor to another document (`X-Reactolith-Location`). */
+      external: true;
+      cancelled?: false;
+      result: false;
+      url: string;
     };
 
 export const isRelativeHref = (href: string | null): href is string => {
@@ -137,6 +164,13 @@ export class Router extends EventEmitter<RouterEventMap> {
   private readonly boundOnSubmit: (e: SubmitEvent) => void;
   private readonly boundOnPopState?: () => void;
   private inflight: AbortController | null = null;
+  /** The visit that is leaving the page through `nav:external`, until the document unloads. */
+  private leaving: {
+    input: URL | string;
+    init: RequestInit;
+    pushState: boolean;
+  } | null = null;
+  private readonly boundOnPageShow?: (e: PageTransitionEvent) => void;
   /**
    * Path (pathname + search, no hash) of the URL whose HTML the App last
    * rendered. Used by the popstate handler to recognise hash-only history
@@ -193,6 +227,17 @@ export class Router extends EventEmitter<RouterEventMap> {
         void this.visit(newPath, { method: "GET" }, false).catch(() => {});
       };
       win.addEventListener("popstate", this.boundOnPopState);
+
+      // A page that left through `nav:external` can come back from the
+      // back/forward cache with whatever state it had when it left.
+      this.boundOnPageShow = (e) => {
+        if (!e.persisted || !this.leaving) return;
+        const { input, init, pushState } = this.leaving;
+        this.leaving = null;
+        this.emit("nav:cancelled", input, init, pushState);
+        this.emit("nav:restored", input, init, pushState);
+      };
+      win.addEventListener("pageshow", this.boundOnPageShow);
     }
 
     doc.addEventListener("click", this.boundOnClick);
@@ -206,6 +251,12 @@ export class Router extends EventEmitter<RouterEventMap> {
       this.doc.defaultView.removeEventListener(
         "popstate",
         this.boundOnPopState,
+      );
+    }
+    if (this.boundOnPageShow && this.doc.defaultView) {
+      this.doc.defaultView.removeEventListener(
+        "pageshow",
+        this.boundOnPageShow,
       );
     }
     this.inflight?.abort();
@@ -251,7 +302,8 @@ export class Router extends EventEmitter<RouterEventMap> {
     this.emit("nav:started", input, init, pushState);
 
     let response: Response;
-    let html: string;
+    let html = "";
+    let external: string | null;
     // Assigned by readDocument() below; every path out of the catch either
     // returns or rethrows, so it is never read before it is set.
     let stream: FragmentStream | null;
@@ -261,7 +313,14 @@ export class Router extends EventEmitter<RouterEventMap> {
         headers: this.buildHeaders(init),
         signal: controller.signal,
       });
-      ({ html, stream } = await this.readDocument(response));
+      external = this.externalLocation(response);
+      if (external !== null) {
+        // Nothing to render: drop the body instead of reading it.
+        stream = null;
+        void Promise.resolve(response.body?.cancel?.()).catch(() => {});
+      } else {
+        ({ html, stream } = await this.readDocument(response));
+      }
     } catch (error) {
       if (controller.signal.aborted) {
         // Superseded by a newer visit(). Emit a terminal `nav:cancelled`
@@ -292,6 +351,10 @@ export class Router extends EventEmitter<RouterEventMap> {
     }
 
     if (this.inflight === controller) this.inflight = null;
+
+    if (external !== null) {
+      return this.leaveFor(input, init, pushState, external);
+    }
 
     const original = typeof input === "string" ? input : input.toString();
     const finalUrl = response.redirected ? response.url : original;
@@ -340,6 +403,46 @@ export class Router extends EventEmitter<RouterEventMap> {
     this.emit(event, input, init, pushState, response, html, finalUrl);
     this.emit("nav:ended", input, init, pushState, response, html, finalUrl);
     return { result, response, html, finalUrl };
+  }
+
+  /**
+   * The absolute URL a response sends the visitor to through
+   * `X-Reactolith-Location`, or `null` when it does not. Only http(s) is
+   * accepted: the value comes from a response, and `javascript:` or `data:`
+   * must never reach `location`.
+   */
+  private externalLocation(response: Response): string | null {
+    // Test doubles and opaque responses may not expose headers at all.
+    const value = response.headers?.get?.(REACTOLITH_LOCATION_HEADER);
+    if (!value) return null;
+    let url: URL;
+    try {
+      url = new URL(value, this.doc.baseURI);
+    } catch {
+      throw new Error(`${REACTOLITH_LOCATION_HEADER} is not a valid URL`);
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      throw new Error(`${REACTOLITH_LOCATION_HEADER} must be an http(s) URL`);
+    }
+    return url.href;
+  }
+
+  /** Leave the page for another document; the visit ends with the page. */
+  private leaveFor(
+    input: URL | string,
+    init: RequestInit,
+    pushState: boolean,
+    url: string,
+  ): VisitResult {
+    this.leaving = { input, init, pushState };
+    this.emit("nav:external", input, init, pushState, url);
+    this.assignLocation(url);
+    return { external: true, result: false, url };
+  }
+
+  /** Seam for tests: jsdom cannot navigate. */
+  protected assignLocation(url: string): void {
+    this.doc.defaultView?.location.assign(url);
   }
 
   /**

@@ -61,3 +61,14 @@ export const REACTOLITH_FROM_HEADER = "X-Reactolith-From";
 
 /** Comma-separated placeholder names currently in the tree (opt-in). */
 export const REACTOLITH_FRAGMENTS_HEADER = "X-Reactolith-Fragments";
+
+/**
+ * Response header that sends the visitor to another document. A router visit
+ * is a `fetch`, and a `fetch` cannot follow a redirect to another origin (an
+ * OAuth start, a payment page, SSO): it fails with an opaque network error and
+ * the page appears to hang. A server that sees {@link REACTOLITH_HEADER} on the
+ * request answers such a redirect with this header instead (any 2xx/4xx
+ * status; `409` by convention) and the router leaves the page with a normal
+ * document navigation.
+ */
+export const REACTOLITH_LOCATION_HEADER = "X-Reactolith-Location";

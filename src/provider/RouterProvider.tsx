@@ -103,6 +103,8 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
       router.on("nav:ended", end),
       router.on("render:failed", onRenderFailed),
       router.on("nav:error", onNavError),
+      // A page that left through `nav:external` came back from the bfcache.
+      router.on("nav:restored", () => setLoading(false)),
     ];
 
     return () => {
